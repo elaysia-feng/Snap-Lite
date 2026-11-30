@@ -37,6 +37,9 @@ private:
     void AdjustZoom(int wheelDelta);
     void SetOpacity(BYTE opacity);
     void PositionOpacityControl();
+    void ShowOpacityControl();
+    void ScheduleHideOpacityControl();
+    void HideOpacityControlIfIdle();
     void ShowContextMenu();
     void CopyPin();
     void SavePinAs();
@@ -55,6 +58,7 @@ private:
     int bitmapHeight_{};
     double zoom_{1.0};
     BYTE opacity_{255};
+    bool trackingMouse_{false};
     std::wstring hudText_{};
     ULONGLONG hudExpireTick_{0};
 };

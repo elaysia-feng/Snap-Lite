@@ -29,13 +29,15 @@ constexpr UINT WM_PIN_COPY = WM_APP + 102;
 constexpr UINT WM_PIN_SAVE_AS = WM_APP + 103;
 constexpr UINT WM_PIN_CLOSE = WM_APP + 104;
 constexpr UINT WM_PIN_MENU_CLOSED = WM_APP + 105;
+constexpr UINT WM_PIN_CONTROL_ACTIVITY = WM_APP + 106;
 
 constexpr int kMenuWidth = 244;
 constexpr int kMenuHeight = 196;
-constexpr int kOpacityControlWidth = 148;
-constexpr int kOpacityControlHeight = 44;
+constexpr int kOpacityControlWidth = 140;
+constexpr int kOpacityControlHeight = 24;
 constexpr BYTE kMinOpacity = 0;
 constexpr UINT_PTR kPinHudTimerId = 1;
+constexpr UINT_PTR kPinControlHideTimerId = 2;
 constexpr SIZE_T kMaxClipboardPayloadBytes = 512ull * 1024ull * 1024ull;
 
 DWORD gPendingClipboardSequence = 0;
@@ -56,34 +58,86 @@ struct PinMenuState {
     bool opacityControl{};
 };
 
-constexpr RECT kOpacityTrack{14, 26, kOpacityControlWidth - 14, 38};
+constexpr RECT kOpacityTrack{10, 6, 94, 18};
 
 void PaintOpacityControl(HWND hwnd, BYTE opacity) {
     PAINTSTRUCT ps{};
-    HDC dc = BeginPaint(hwnd, &ps);
+    HDC paintDc = BeginPaint(hwnd, &ps);
+    if (!paintDc) {
+        EndPaint(hwnd, &ps);
+        return;
+    }
+
     RECT client{};
     GetClientRect(hwnd, &client);
-    ui::FillRoundRect(dc, client, 12, ui::kSurface, ui::kBorder);
+    const int width = std::max<int>(1, client.right - client.left);
+    const int height = std::max<int>(1, client.bottom - client.top);
+    HDC memDc = CreateCompatibleDC(paintDc);
+    HBITMAP memBitmap = memDc ? CreateCompatibleBitmap(paintDc, width, height) : nullptr;
+    const HGDIOBJ oldBitmap = (memDc && memBitmap) ? SelectObject(memDc, memBitmap) : nullptr;
+    HDC dc = (memDc && memBitmap) ? memDc : paintDc;
+
+    ui::FillSolid(dc, client, ui::kSurface);
+    ui::FillRoundRect(dc, client, 12, ui::kCard, ui::kBorder);
 
     const int percent = MulDiv(opacity, 100, 255);
-    wchar_t label[32]{};
-    swprintf_s(label, L"透明度 %d%%", percent);
-    HFONT font = ui::MakeFont(GetDpiForWindow(hwnd), 9, FW_SEMIBOLD);
-    HGDIOBJ oldFont = font ? SelectObject(dc, font) : nullptr;
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, ui::kText);
-    RECT labelRect{0, 2, kOpacityControlWidth, 24};
-    DrawTextW(dc, label, -1, &labelRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    const float trackLeft = static_cast<float>(kOpacityTrack.left);
+    const float trackRight = static_cast<float>(kOpacityTrack.right);
+    const float trackW = trackRight - trackLeft;
+    const float cy = static_cast<float>(kOpacityTrack.top + kOpacityTrack.bottom) * 0.5f;
+    const float knobX = trackLeft + (static_cast<float>(percent) / 100.0f) * trackW;
 
-    const int knobX = kOpacityTrack.left +
-        MulDiv(percent, kOpacityTrack.right - kOpacityTrack.left, 100);
-    const int centerY = (kOpacityTrack.top + kOpacityTrack.bottom) / 2;
-    ui::FillSolid(dc, {kOpacityTrack.left, centerY - 2, kOpacityTrack.right, centerY + 2}, ui::kSliderTrack);
-    ui::FillSolid(dc, {kOpacityTrack.left, centerY - 2, knobX, centerY + 2}, ui::kAccent);
-    ui::FillRoundRect(dc, {knobX - 6, centerY - 6, knobX + 6, centerY + 6},
-                      12, ui::kCard, ui::kAccentStrong);
+    {
+        Gdiplus::Graphics graphics(dc);
+        if (graphics.GetLastStatus() == Gdiplus::Ok) {
+            graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            const auto toGdiColor = [](COLORREF c) {
+                return Gdiplus::Color(255, GetRValue(c), GetGValue(c), GetBValue(c));
+            };
+            const auto fillTrack = [&](float x, float w, COLORREF color) {
+                const float h = 4.0f;
+                const float y = cy - h * 0.5f;
+                if (w <= h) {
+                    Gdiplus::SolidBrush b(toGdiColor(color));
+                    graphics.FillEllipse(&b, x, y, std::max(2.0f, w), h);
+                    return;
+                }
+                Gdiplus::GraphicsPath path;
+                path.AddArc(x, y, h, h, 90.0f, 180.0f);
+                path.AddArc(x + w - h, y, h, h, 270.0f, 180.0f);
+                path.CloseFigure();
+                Gdiplus::SolidBrush b(toGdiColor(color));
+                graphics.FillPath(&b, &path);
+            };
+            fillTrack(trackLeft, trackW, ui::kSliderTrack);
+            if (knobX > trackLeft + 0.5f) {
+                fillTrack(trackLeft, knobX - trackLeft, ui::kAccent);
+            }
+            Gdiplus::SolidBrush knobFill(toGdiColor(ui::kCard));
+            Gdiplus::Pen knobRing(toGdiColor(ui::kAccentStrong), 1.8f);
+            graphics.FillEllipse(&knobFill, knobX - 4.5f, cy - 4.5f, 9.0f, 9.0f);
+            graphics.DrawEllipse(&knobRing, knobX - 4.5f, cy - 4.5f, 9.0f, 9.0f);
+        }
+    }
+
+    const UINT dpi = GetDpiForWindow(hwnd);
+    HFONT font = ui::MakeFont(dpi ? dpi : 96, 8, FW_SEMIBOLD);
+    const HGDIOBJ oldFont = font ? SelectObject(dc, font) : nullptr;
+    wchar_t label[16]{};
+    swprintf_s(label, L"%d%%", percent);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, percent == 0 ? ui::kAccentAction : ui::kTextSecondary);
+    RECT labelRect{96, 0, kOpacityControlWidth - 6, kOpacityControlHeight};
+    DrawTextW(dc, label, -1, &labelRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     if (oldFont) SelectObject(dc, oldFont);
     if (font) DeleteObject(font);
+
+    if (dc == memDc) {
+        BitBlt(paintDc, 0, 0, width, height, memDc, 0, 0, SRCCOPY);
+    }
+    if (oldBitmap) SelectObject(memDc, oldBitmap);
+    if (memBitmap) DeleteObject(memBitmap);
+    if (memDc) DeleteDC(memDc);
     EndPaint(hwnd, &ps);
 }
 
@@ -293,6 +347,9 @@ LRESULT CALLBACK PinMenuWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
         if (!state->trackingMouse) {
             TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
             state->trackingMouse = TrackMouseEvent(&track) != FALSE;
+            if (state->opacityControl && state->owner && IsWindow(state->owner)) {
+                PostMessageW(state->owner, WM_PIN_CONTROL_ACTIVITY, 1, 0);
+            }
         }
         POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         if (state->dragging) {
@@ -309,12 +366,29 @@ LRESULT CALLBACK PinMenuWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
     case WM_MOUSELEAVE:
         if (state) {
             state->trackingMouse = false;
+            if (state->opacityControl && !state->dragging &&
+                state->owner && IsWindow(state->owner)) {
+                PostMessageW(state->owner, WM_PIN_CONTROL_ACTIVITY, 0, 0);
+            }
             if (!state->dragging && state->hoverRow != -1) {
                 state->hoverRow = -1;
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
         }
         return 0;
+    case WM_SETCURSOR:
+        if (state && state->opacityControl) {
+            POINT cursor{};
+            GetCursorPos(&cursor);
+            ScreenToClient(hwnd, &cursor);
+            RECT slider = kOpacityTrack;
+            InflateRect(&slider, 8, 4);
+            if (PtInRect(&slider, cursor)) {
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                return TRUE;
+            }
+        }
+        break;
     case WM_LBUTTONDOWN: {
         if (!state) {
             return 0;
@@ -349,11 +423,18 @@ LRESULT CALLBACK PinMenuWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
             if (GetCapture() == hwnd) {
                 ReleaseCapture();
             }
+            if (state->opacityControl && state->owner && IsWindow(state->owner)) {
+                PostMessageW(state->owner, WM_PIN_CONTROL_ACTIVITY, 0, 0);
+            }
         }
         return 0;
     case WM_CAPTURECHANGED:
         if (state) {
+            const bool wasDragging = state->dragging;
             state->dragging = false;
+            if (wasDragging && state->opacityControl && state->owner && IsWindow(state->owner)) {
+                PostMessageW(state->owner, WM_PIN_CONTROL_ACTIVITY, 0, 0);
+            }
         }
         return 0;
     case WM_KEYDOWN:
@@ -816,7 +897,6 @@ bool PinWindow::Create(HINSTANCE instance, HBITMAP bitmap) {
     self->opacityControl_ = CreatePinMenu(hwnd, self->opacity_, {x, y}, true);
     if (self->opacityControl_) {
         self->PositionOpacityControl();
-        ShowWindow(self->opacityControl_, SW_SHOWNOACTIVATE);
     }
     UpdateWindow(hwnd);
     return true;
@@ -973,27 +1053,75 @@ void PinWindow::SetOpacity(BYTE opacity) {
             }
         }
     }
+    if (opacity_ == 0) {
+        ShowOpacityControl();
+    }
 }
 
 void PinWindow::PositionOpacityControl() {
-    if (!opacityControl_) return;
+    if (!opacityControl_ || !hwnd_) return;
 
     RECT bounds{};
     GetWindowRect(hwnd_, &bounds);
     int x = bounds.left + (bounds.right - bounds.left - kOpacityControlWidth) / 2;
-    int y = bounds.top + (bounds.bottom - bounds.top - kOpacityControlHeight) / 2;
+    int y = bounds.bottom + 6;
     MONITORINFO info{sizeof(info)};
     if (GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &info)) {
+        if (y + kOpacityControlHeight > info.rcWork.bottom) {
+            y = bounds.top - kOpacityControlHeight - 6;
+        }
+        if (y < info.rcWork.top) {
+            x = bounds.right - kOpacityControlWidth - 8;
+            y = bounds.bottom - kOpacityControlHeight - 8;
+        }
         x = std::clamp(x, static_cast<int>(info.rcWork.left),
-                       static_cast<int>(std::max(info.rcWork.left, info.rcWork.right - kOpacityControlWidth)));
+                       static_cast<int>(std::max<LONG>(info.rcWork.left, info.rcWork.right - kOpacityControlWidth)));
         y = std::clamp(y, static_cast<int>(info.rcWork.top),
-                       static_cast<int>(std::max(info.rcWork.top, info.rcWork.bottom - kOpacityControlHeight)));
+                       static_cast<int>(std::max<LONG>(info.rcWork.top, info.rcWork.bottom - kOpacityControlHeight)));
     }
-    SetWindowPos(opacityControl_, nullptr, x, y, 0, 0,
-                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(opacityControl_, HWND_TOPMOST, x, y, 0, 0,
+                 SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
+void PinWindow::ShowOpacityControl() {
+    if (!opacityControl_ || !hwnd_) return;
+    KillTimer(hwnd_, kPinControlHideTimerId);
+    PositionOpacityControl();
+    if ((!contextMenu_ || !IsWindowVisible(contextMenu_)) && !IsWindowVisible(opacityControl_)) {
+        ShowWindow(opacityControl_, SW_SHOWNOACTIVATE);
+    }
+}
+
+void PinWindow::ScheduleHideOpacityControl() {
+    if (!hwnd_ || opacity_ == 0) return;
+    SetTimer(hwnd_, kPinControlHideTimerId, 280, nullptr);
+}
+
+void PinWindow::HideOpacityControlIfIdle() {
+    if (!hwnd_ || !opacityControl_ || opacity_ == 0) return;
+    const auto* ctrlState = reinterpret_cast<const PinMenuState*>(GetWindowLongPtrW(opacityControl_, GWLP_USERDATA));
+    if (ctrlState && ctrlState->dragging) return;
+
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    RECT pinRect{};
+    GetWindowRect(hwnd_, &pinRect);
+    if (PtInRect(&pinRect, cursor)) return;
+
+    RECT ctrlRect{};
+    GetWindowRect(opacityControl_, &ctrlRect);
+    InflateRect(&ctrlRect, 4, 8);
+    if (PtInRect(&ctrlRect, cursor)) return;
+
+    if (IsWindowVisible(opacityControl_)) {
+        ShowWindow(opacityControl_, SW_HIDE);
+    }
 }
 
 void PinWindow::ShowContextMenu() {
+    if (opacity_ > 0 && opacityControl_ && IsWindowVisible(opacityControl_)) {
+        ShowWindow(opacityControl_, SW_HIDE);
+    }
     if (contextMenu_ && IsWindow(contextMenu_)) {
         DestroyWindow(contextMenu_);
         contextMenu_ = nullptr;
@@ -1146,7 +1274,33 @@ LRESULT PinWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
+        if (wParam == kPinControlHideTimerId) {
+            KillTimer(hwnd_, kPinControlHideTimerId);
+            HideOpacityControlIfIdle();
+            return 0;
+        }
         break;
+
+    case WM_MOUSEMOVE:
+        if (!trackingMouse_) {
+            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd_, 0};
+            trackingMouse_ = TrackMouseEvent(&track) != FALSE;
+        }
+        ShowOpacityControl();
+        return 0;
+
+    case WM_MOUSELEAVE:
+        trackingMouse_ = false;
+        ScheduleHideOpacityControl();
+        return 0;
+
+    case WM_PIN_CONTROL_ACTIVITY:
+        if (wParam) {
+            KillTimer(hwnd_, kPinControlHideTimerId);
+        } else {
+            ScheduleHideOpacityControl();
+        }
+        return 0;
 
     case WM_KEYDOWN:
         if (wParam == VK_ESCAPE) {
@@ -1213,6 +1367,10 @@ LRESULT PinWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         return 0;
 
     case WM_NCDESTROY: {
+        if (opacityControl_ && IsWindow(opacityControl_)) {
+            DestroyWindow(opacityControl_);
+            opacityControl_ = nullptr;
+        }
         if (contextMenu_ && IsWindow(contextMenu_)) {
             DestroyWindow(contextMenu_);
             contextMenu_ = nullptr;
